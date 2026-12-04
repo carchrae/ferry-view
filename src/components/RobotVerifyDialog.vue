@@ -10,14 +10,22 @@
     @update:model-value="emit('update:modelValue', $event)"
   >
     <q-card class="q-pa-md verify-card">
-      <!-- Camera + sailing identity, not a task heading: plenty of riders
-           open this just to see the photos. -->
-      <div class="text-subtitle2 q-mb-xs">
-        <q-icon name="photo_camera" color="indigo" class="q-mr-xs" />{{ cameraName
-        }}<template v-if="sailingLabel"> — {{ sailingLabel }}</template>
-        <span v-if="departedLabel" class="text-grey-6 text-weight-regular">
-          (left {{ departedLabel }})</span
-        >
+      <!-- Sailing + camera identity, not a task heading: plenty of riders
+           open this just to see the photos. Which sailing on the left; on the
+           right, which camera and when the frame on screen was taken — the
+           two times are different things and read as such only when apart.
+           Wraps to two lines when "(left …)" makes it too long for a phone. -->
+      <div class="text-subtitle2 q-mb-xs row items-baseline justify-between verify-title">
+        <div v-if="sailingTitle">
+          {{ sailingTitle }}
+          <span v-if="departedLabel" class="text-grey-6 text-weight-regular">
+            (left {{ departedLabel }})</span
+          >
+        </div>
+        <div>
+          <q-icon name="photo_camera" color="indigo" class="q-mr-xs" />{{ cameraName
+          }}<template v-if="frame"> at {{ titleTime(frame.ts) }}</template>
+        </div>
       </div>
       <template v-if="frame">
         <!-- Tap the frame for the fullscreen pinch/zoom viewer — the small
@@ -482,9 +490,14 @@ const frame = computed(() => props.frames[index.value] || null)
 
 // Which webcam these frames come from — the dialog's identity for riders who
 // open it just for the photos.
-const cameraName = computed(() =>
-  props.kind === 'crosswalk' ? 'Bowen at crosswalk' : 'Front of Bowen lineup',
+const cameraName = computed(() => (props.kind === 'crosswalk' ? 'Crosswalk' : 'Front of lineup'))
+// "3:15pm Sailing" — or "3:15pm Sailing — Fri Dec 4" when the label carries a day.
+const sailingTitle = computed(() =>
+  props.sailingLabel ? props.sailingLabel.replace(/^(\S+)/, '$1 Sailing') : '',
 )
+// The frame's time in the title, written like the sailing time beside it
+// ("2:40pm"; the stepper under the photo keeps its own "2:40 pm").
+const titleTime = (ts) => dayjs(ts).tz(TZ).format('h:mma')
 
 // Where the robot looks on this camera — the model's own geometry.
 const roi = computed(() =>
@@ -1043,6 +1056,9 @@ function openZoom(url) {
 </script>
 
 <style scoped>
+.verify-title {
+  column-gap: 12px;
+}
 .answer-row .q-btn {
   min-width: 5.5rem;
 }
