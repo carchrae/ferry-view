@@ -61,8 +61,9 @@ export async function connectAdmin(projectId, { storage = false, storageBucket }
 
 // OAuth2 client backed by the `firebase login` account. firebase-tools is a
 // root devDependency with CommonJS internals; loaded lazily so the key-file
-// path works without it.
-async function firebaseCliAuthClient() {
+// path works without it. Exported for scripts that call a Google API with no
+// client class here (Cloud Logging in ais-diag-log.js).
+export async function firebaseCliAuthClient() {
   const auth = require('firebase-tools/lib/auth')
   const { requireAuth } = require('firebase-tools/lib/requireAuth')
   const apiv2 = require('firebase-tools/lib/apiv2')
