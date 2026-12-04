@@ -19,8 +19,7 @@
             </div>
             <div class="text-caption text-grey-7">
               <template v-if="isOnline">
-                Nothing new since {{ formatTime12h(ferryData.lastUpdate) }} — what's below may be
-                out of date.
+                Nothing new since {{ lastDataWhen }} — what's below may be out of date.
               </template>
               <template v-else>
                 You're offline. This is the last data that reached the app.
@@ -122,15 +121,24 @@
             <div class="row items-center no-wrap">
               <div class="col ellipsis">
                 <div class="text-subtitle2 ellipsis">{{ ferryData.vesselName }}</div>
-                <div class="text-caption text-grey-6 ellipsis">
-                  updated at {{ formatTime12h(ferryData.lastUpdate) }}
+                <div
+                  class="text-caption ellipsis"
+                  :class="connectionLost ? 'text-negative' : 'text-grey-6'"
+                >
+                  {{ lastDataIsToday ? 'updated at' : 'updated' }} {{ lastDataWhen }}
                 </div>
               </div>
               <!-- Where the boat is and how it's running, as a pair on the
                    right. Capped so a long "Docked at Horseshoe Bay for
                    12 min" trims rather than squeezing the name out. -->
               <div class="vs-where text-caption text-right text-no-wrap q-ml-sm">
-                <div class="text-grey-8 ellipsis">{{ speedText }}</div>
+                <!-- No data arriving: say so in place of where the boat is —
+                     "docked at HSB for 12 min" would go on counting from
+                     whatever last reached the phone. -->
+                <div v-if="connectionLost" class="text-negative text-weight-medium ellipsis">
+                  {{ connectionText }}
+                </div>
+                <div v-else class="text-grey-8 ellipsis">{{ connectionText || speedText }}</div>
                 <div
                   v-if="lastSailingStatus"
                   class="text-weight-medium"
@@ -146,13 +154,13 @@
                 round
                 unelevated
                 size="md"
-                color="green-1"
-                text-color="primary"
-                :icon="speedIcon"
-                aria-label="Ferry on the map"
-                @click="openMap"
+                :color="vesselBtn.color"
+                :text-color="vesselBtn.textColor"
+                :icon="vesselBtn.icon"
+                :aria-label="vesselBtn.label"
+                @click="onVesselBtn"
                 class="q-ml-sm"
-                :class="{ 'vs-pulse': pulseIcon }"
+                :class="{ 'vs-pulse': vesselBtn.pulse }"
               />
             </div>
             <!-- Below the rule: the next boat each way with its current
@@ -192,24 +200,27 @@
               round
               unelevated
               size="md"
-              color="green-1"
-              text-color="primary"
-              :icon="speedIcon"
-              aria-label="Ferry on the map"
-              @click="openMap"
+              :color="vesselBtn.color"
+              :text-color="vesselBtn.textColor"
+              :icon="vesselBtn.icon"
+              :aria-label="vesselBtn.label"
+              @click="onVesselBtn"
               class="q-mr-sm"
-              :class="{ 'vs-pulse': pulseIcon }"
+              :class="{ 'vs-pulse': vesselBtn.pulse }"
             />
             <div>
               <div class="text-subtitle2">{{ ferryData.vesselName }}</div>
-              <div class="text-caption">{{ speedText }}</div>
+              <div v-if="connectionLost" class="text-caption text-negative text-weight-medium">
+                {{ connectionText }}
+              </div>
+              <div v-else class="text-caption">{{ connectionText || speedText }}</div>
             </div>
             <q-space />
             <RideShareButton ref="rideShareBtn" :rides="sortedRides" class="q-mr-sm" />
             <ServiceNoticeButton class="q-mr-sm" @sign-in="showSignInDialog = true" />
-            <div class="text-caption text-grey-6">
+            <div class="text-caption" :class="connectionLost ? 'text-negative' : 'text-grey-6'">
               Last Update <br />
-              {{ formatTime12h(ferryData.lastUpdate) }}
+              {{ lastDataWhen }}
             </div>
           </q-card-section>
         </q-card>
@@ -1354,6 +1365,32 @@
 
     <!-- One-time offer of the new default look, for devices that had already
          picked a style before it changed. -->
+    <!-- Tapping the status button while offline: the map it normally opens
+         needs the internet too, so say what's wrong instead. Closes by itself
+         when the connection comes back. -->
+    <q-dialog v-model="showOfflineDialog">
+      <q-card style="min-width: 300px; max-width: 400px">
+        <q-card-section>
+          <div class="row items-center no-wrap">
+            <q-icon name="wifi_off" color="negative" size="24px" class="q-mr-sm" />
+            <div class="text-subtitle1">No internet connection</div>
+          </div>
+          <div class="text-body2 text-grey-8 q-mt-sm">
+            You're not online, so nothing here can update. What's on screen is from
+            <b>{{ lastDataWhen }}</b> — the ferry's position, how late it's running, how full the
+            sailings are and the camera pictures may all have changed since.
+          </div>
+          <div class="text-body2 text-grey-8 q-mt-sm">
+            Check airplane mode, Wi-Fi and mobile data. The page catches up by itself as soon as
+            you're back online.
+          </div>
+        </q-card-section>
+        <q-card-actions align="right">
+          <q-btn unelevated no-caps color="primary" label="OK" class="app-btn" v-close-popup />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
     <q-dialog v-model="showStyleOffer">
       <q-card style="min-width: 300px; max-width: 400px">
         <q-card-section>
@@ -1416,6 +1453,7 @@ import { useFirestoreFerryListener } from 'src/composables/useFirestoreFerryList
 import { useRides } from 'src/composables/useRides'
 import { useInstall } from 'src/composables/useInstall'
 import { useSchedule, timeToDate } from 'src/composables/useSchedule'
+import { logTimeToDate } from '../../functions/lib/time.js'
 import {
   formatTime12h,
   normalizeTime,
@@ -1770,6 +1808,10 @@ const nextHints = computed(() =>
 // anything about it does, so the offline case gets a different message and no
 // pointless Refresh button.
 const STALE_AFTER_MS = 5 * 60 * 1000
+// Sooner than the overlay, and quieter: the vessel card's status icon turns
+// into a flashing no-connection sign and its "where the boat is" line says so
+// (see connectionLost). Two missed polls — one late poll alone can't trip it.
+const CONNECTION_LOST_AFTER_MS = 2 * 60 * 1000
 // Nothing is judged stale until the page has been up this long, so a slow
 // first snapshot can't flash the overlay on load.
 const STALE_GRACE_MS = 10 * 1000
@@ -1788,17 +1830,99 @@ function setOffline() {
 function reloadPage() {
   window.location.reload()
 }
-function onVisible() {
-  if (document.visibilityState !== 'visible') return
-  nowTick.value = Date.now()
+// Coming back to the page — the phone case this whole section exists for:
+// the app was in the background (or the phone asleep) and is opened again
+// showing exactly what it last drew. While it was away its timers were
+// suspended and the online/offline events may never have been delivered, so
+// nothing here can be trusted to have kept up: re-read the clock and the
+// connection now. `returning` restarts the grace period, so data that is
+// merely old because the page was asleep reads as "updating…" for the few
+// seconds a fresh snapshot takes, not as a red alarm — and never as live.
+function recheck(returning) {
+  const now = Date.now()
+  nowTick.value = now
+  if (returning) mountedAt.value = now
+  if (typeof navigator !== 'undefined') isOnline.value = navigator.onLine
 }
+function onVisible() {
+  if (document.visibilityState === 'visible') recheck(true)
+}
+// Restored from the back/forward cache, where visibilitychange doesn't fire.
+function onPageShow(e) {
+  if (e.persisted) recheck(true)
+}
+function onFocus() {
+  recheck(false)
+}
+
+// How old the data on screen is, two ways. `fetchedAt` is the poll's own
+// clock, to the millisecond and with a date. `lastUpdate` is the feed's
+// "HH:mm" with no date: bound to today it put last night's data hours in the
+// FUTURE the next morning, so a phone opened offline at breakfast never
+// looked stale — logTimeToDate reads a time ahead of now as yesterday's.
+const fetchedAgeMs = computed(() => {
+  const at = ferryData.value?.fetchedAt
+  return at ? nowTick.value - at : null
+})
+const lastUpdateAgeMs = computed(() => {
+  const t = logTimeToDate(ferryData.value?.lastUpdate)
+  return t ? nowTick.value - t.valueOf() : null
+})
+const pastGrace = computed(() => nowTick.value - mountedAt.value >= STALE_GRACE_MS)
 
 const isStale = computed(() => {
   if (!ferryData.value?.lastUpdate) return false
-  if (nowTick.value - mountedAt.value < STALE_GRACE_MS) return false
-  const t = timeToDate(ferryData.value.lastUpdate)
-  if (!t) return false
-  return nowTick.value - t.valueOf() > STALE_AFTER_MS
+  // The grace period is for a snapshot that is on its way; offline, none is.
+  if (isOnline.value && !pastGrace.value) return false
+  // Either clock: the feed can freeze while the doc is still being rewritten
+  // for other reasons, and a day-old doc can carry a fresh-looking HH:mm.
+  return Math.max(fetchedAgeMs.value ?? 0, lastUpdateAgeMs.value ?? 0) > STALE_AFTER_MS
+})
+
+// The vessel card's own no-connection sign. Offline is known the moment the
+// phone says so (airplane mode), so that doesn't wait for the data to age or
+// for the load grace; otherwise it's the poll clock, which unlike the feed's
+// whole-minute `lastUpdate` can carry a 2-minute limit without flickering.
+//   live     — data is arriving
+//   checking — the data on screen is old, but the page has only just loaded
+//              or been reopened and a fresh snapshot is still due: not an
+//              alarm yet, but not shown as live either
+//   stalled  — online, and still nothing after the grace period
+//   offline  — the phone has no connection
+const connectionState = computed(() => {
+  if (!ferryData.value) return 'live'
+  if (!isOnline.value) return 'offline'
+  const old = (fetchedAgeMs.value ?? lastUpdateAgeMs.value ?? 0) > CONNECTION_LOST_AFTER_MS
+  if (!old) return 'live'
+  return pastGrace.value ? 'stalled' : 'checking'
+})
+const connectionLost = computed(
+  () => connectionState.value === 'offline' || connectionState.value === 'stalled',
+)
+// Takes speedText's place as the caption beside the vessel name (hence
+// lowercase); empty when live, so speedText shows.
+const connectionText = computed(
+  () =>
+    ({ offline: 'no connection', stalled: 'not updating', checking: 'updating…' })[
+      connectionState.value
+    ] || '',
+)
+
+// When the data on screen is from, for the card, the overlay and the offline
+// dialog. A bare time is only honest for today's data: a phone opened offline
+// in the morning is showing last night's.
+const lastDataDay = computed(() => {
+  const at = ferryData.value?.fetchedAt
+  return at ? dayjs(at).tz(TZ) : null
+})
+const lastDataIsToday = computed(
+  () => !lastDataDay.value || lastDataDay.value.format('YYYY-MM-DD') === todayIso.value,
+)
+const lastDataWhen = computed(() => {
+  const time = formatTime12h(ferryData.value?.lastUpdate)
+  if (lastDataIsToday.value) return time
+  const daysAgo = dayjs(todayIso.value).diff(lastDataDay.value.format('YYYY-MM-DD'), 'day')
+  return `${daysAgo === 1 ? 'yesterday' : lastDataDay.value.format('MMM D')} at ${time}`
 })
 
 // How the last sailing ran, as the line under the update time. Spelled out
@@ -3543,6 +3667,58 @@ function openMap() {
   pulseIcon.value = false
   showMapDialog.value = true
 }
+// Offline, the map is no use — it needs the internet as much as the page
+// does — so the button explains instead. (Online but not updating, the map
+// still works and is the next best thing.)
+const showOfflineDialog = ref(false)
+function onVesselBtn() {
+  if (connectionState.value === 'offline') showOfflineDialog.value = true
+  else openMap()
+}
+watch(isOnline, (online) => {
+  if (online) showOfflineDialog.value = false
+})
+// The round status button, in both card styles. With no data arriving it
+// stops being "the boat" and becomes the no-connection sign: red, flashing,
+// and it keeps flashing however often it's tapped (it still opens the map).
+const vesselBtn = computed(() => {
+  const state = connectionState.value
+  if (state === 'offline') {
+    return {
+      icon: 'wifi_off',
+      color: 'red-1',
+      textColor: 'negative',
+      label: 'No internet connection — what this means',
+      pulse: true,
+    }
+  }
+  if (state === 'stalled') {
+    return {
+      icon: 'sync_problem',
+      color: 'red-1',
+      textColor: 'negative',
+      label: 'Not updating — ferry on the map',
+      pulse: true,
+    }
+  }
+  if (state === 'checking') {
+    // Not the anchor or the sail: where the boat was is exactly what's in doubt.
+    return {
+      icon: 'sync',
+      color: 'grey-3',
+      textColor: 'grey-7',
+      label: 'Updating — ferry on the map',
+      pulse: false,
+    }
+  }
+  return {
+    icon: speedIcon.value,
+    color: 'green-1',
+    textColor: 'primary',
+    label: 'Ferry on the map',
+    pulse: pulseIcon.value,
+  }
+})
 
 let camRefreshInterval
 onMounted(() => {
@@ -3562,6 +3738,8 @@ onMounted(() => {
   // Timers are throttled or suspended while the page is hidden, so the stale
   // overlay would otherwise be up to a tick late on resume.
   document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('pageshow', onPageShow)
+  window.addEventListener('focus', onFocus)
 })
 onUnmounted(() => {
   clearInterval(camRefreshInterval)
@@ -3570,6 +3748,8 @@ onUnmounted(() => {
   window.removeEventListener('online', setOnline)
   window.removeEventListener('offline', setOffline)
   document.removeEventListener('visibilitychange', onVisible)
+  window.removeEventListener('pageshow', onPageShow)
+  window.removeEventListener('focus', onFocus)
   Object.values(retryTimeouts).forEach(clearTimeout)
 })
 </script>
