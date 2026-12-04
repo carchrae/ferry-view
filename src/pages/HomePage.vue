@@ -3420,6 +3420,17 @@ const isSailing = computed(() => {
 // not a sentence of its own ("left Bowen 5 min ago", "docked at HSB"). HSB
 // as everywhere else on the card — the column title spells it out once.
 const shortPlace = (loc) => (loc === 'Horseshoe Bay' ? 'HSB' : loc)
+// "docked at HSB for 18 min" from the live AIS position classification
+// (aisLocation + aisLocationSince) — null when the boat isn't at a terminal.
+function aisDockedText() {
+  const loc = ferryData.value?.aisLocation
+  if (loc !== 'Bowen' && loc !== 'Horseshoe Bay') return null
+  const since = ferryData.value.aisLocationSince
+  const mins = since ? Math.round((nowMs() - since) / 60000) : null
+  return mins != null && mins >= 0 && mins < 600
+    ? `docked at ${shortPlace(loc)} for ${mins} min`
+    : `docked at ${shortPlace(loc)}`
+}
 const speedText = computed(() => {
   if (!ferryData.value) return 'waiting for data...'
 
@@ -3428,15 +3439,7 @@ const speedText = computed(() => {
   // AIS position classification (aisLocation + aisLocationSince), which stays fresh.
   if (ferryData.value.usingFallback) {
     if (!ferryData.value.position) return '' // no reliable position to fall back on
-    const loc = ferryData.value.aisLocation
-    if (loc === 'Bowen' || loc === 'Horseshoe Bay') {
-      const since = ferryData.value.aisLocationSince
-      const mins = since ? Math.round((nowMs() - since) / 60000) : null
-      return mins != null && mins >= 0 && mins < 600
-        ? `docked at ${shortPlace(loc)} for ${mins} min`
-        : `docked at ${shortPlace(loc)}`
-    }
-    return 'sailing'
+    return aisDockedText() || 'sailing'
   }
 
   const mostRecent = ferryData.value.recentActivity[0]
@@ -3461,7 +3464,11 @@ const speedText = computed(() => {
     return `docked at ${shortPlace(mostRecent.location)} for ${mins} min`
   }
   if (mostRecent.action === 'Departed') {
-    return `stopped for ${mins} min`
+    // Stopped, but the log's last word is a departure: the arrival at the
+    // other side hasn't been logged yet (or it never left the berth). The log
+    // can't say which port, so the live position does — a docked boat always
+    // names its port.
+    return aisDockedText() || `stopped for ${mins} min`
   }
   return ''
 })
