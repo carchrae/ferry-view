@@ -70,6 +70,41 @@ Cloud Functions logs carry `"Webcam stalled: …"` / `"Webcam recovered: …"` o
 each transition and a per-skip warning naming the path and how long the picture
 has been frozen.
 
+**Unreachable cameras.** A camera can also be live for everyone else and dead
+to us: from 2026-12-10 the community cam's host stopped answering the Cloud
+Function (each fetch hung ~10 s, then `fetch failed`) while a rider's browser —
+which loads the live tile straight from the camera — showed a healthy picture.
+Nothing was saved for days and nothing said why. So a capture where every
+sample fails calls `recordFetchFailure`; `UNREACHABLE_FAILED_CAPTURES` (2) in a
+row publishes `unreachable: true` on the camera's entry in the same health doc
+(`unreachableSince` = the first failure of the run, `failReason` = the last
+sample's error, same 15-minute heartbeat), and the first frame that arrives
+clears it. Nothing in the app reads the flag yet (a "photos haven't been saved
+since…" banner for the home page and the departures page is written but not
+shipped). Logs carry `"Webcam unreachable: …"` /
+`"Webcam reachable again: …"`, and every failed sample now logs the fetch's
+underlying cause (`fetch failed (UND_ERR_CONNECT_TIMEOUT)`), which Node's
+bare `fetch failed` hides.
+
+**Relay fallback (community cam).** When every direct sample fails,
+`captureSamples` fetches the same snapshot through the app's own site:
+`https://app.bowenlift.com/camera/community/<ms>.jpg?t=<ms>`, a proxy rule
+generated into `_redirects` by `scripts/generate-netlify-redirects.mjs`, so the
+request reaches the camera from a different network. The path and query are
+unique per request because the camera sends a 30-day cache lifetime; a relay
+answer that isn't a JPEG (the site's 404 page before the rule is deployed) is
+refused. While direct is known to be down each capture spends one direct probe
+(~10 s), not three, before the relay, and returns to direct the moment a probe
+answers. Production only (`WEBCAM_RELAY_BASE` overrides). A relayed frame is a
+saved frame, so the camera is **not** `unreachable` and riders see no banner;
+the health entry carries `via: 'relay'` / `relaySince` instead, published on
+each switch. Logs: `"Webcam relay used for …"` per rescued capture,
+`"Webcam relay sample N …"` per relay failure, `"Webcam relay in use: …"` /
+`"Webcam direct fetch restored: …"` on the switches, and the diagnostics line
+gains `· relay HTTP 200 …`. `npm run production:webcam-log` reports
+`OK VIA RELAY` and counts rescued captures apart from failed ones. Whether the
+site's network is itself let through is unproven — it may be blocked too.
+
 **Consecutiveness across an outage.** Every terminal rule ("two consecutive
 empty frames", "4 confidently-cars frames") means consecutive *in time*, but
 the streaming state is just counters on the sailing doc — they can't tell a

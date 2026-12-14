@@ -25,10 +25,12 @@ import {
 } from './webcam-decision.js'
 import {
   recordFrame,
+  recordFetchFailure,
   staleSkipMessage,
   CAMERA_BOWEN,
   CAMERA_COMMUNITY,
 } from './webcam-health.js'
+import { maybeDiagnoseUnreachable, noteReachable } from './webcam-diagnose.js'
 
 // Re-exported so existing imports of the decision logic from this file (and
 // the test suite) keep working — the actual definitions now live in
@@ -81,10 +83,63 @@ function logAttribution(kind, decision, now) {
   }
 }
 
-async function captureSamples(url) {
+// Why a fetch failed, as specifically as the runtime will say. Node's fetch
+// reports every network failure as the bare "fetch failed"; the real reason
+// (UND_ERR_CONNECT_TIMEOUT, ECONNRESET, ENOTFOUND…) is on `cause`.
+export function fetchFailureReason(e) {
+  const cause = e?.cause?.code || e?.cause?.message
+  const message = e?.message || String(e)
+  return cause ? `${message} (${cause})` : message
+}
+
+// The community camera's host has, for days at a time, dropped every
+// connection from the address this function calls from while answering the
+// rest of the world (2026-12-10, 2026-12-14 — docs/webcams.md §Unreachable
+// cameras). The app's own site can fetch it for us: a proxy rule there
+// (scripts/generate-netlify-redirects.mjs) serves the camera's snapshot from
+// a different network. Used ONLY when the direct fetch fails, so a healthy
+// camera never touches it. Production only unless WEBCAM_RELAY_BASE is set.
+const RELAY_BASES = { 'bowen-ferry': 'https://app.bowenlift.com' }
+const RELAY_TIMEOUT_MS = 15000
+
+export function communityRelayBase() {
+  if (process.env.WEBCAM_RELAY_BASE) return process.env.WEBCAM_RELAY_BASE
+  return RELAY_BASES[process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT] || null
+}
+
+// A fresh URL per sample: the camera sends a 30-day cache lifetime, so both
+// the path and the query are unique to keep any cache in between from
+// answering with an old frame. (If one did anyway, the stalled-camera check
+// would catch the repeat rather than file it as new.)
+export function communityRelayUrl(now = Date.now()) {
+  const base = communityRelayBase()
+  return base ? `${base}/camera/community/${now}.jpg?t=${now}` : null
+}
+
+const isJpeg = (buf) => buf.length > 2 && buf[0] === 0xff && buf[1] === 0xd8
+
+// Direct fetches known to be failing, per URL, so an outage costs one
+// 10-second probe per capture instead of three before the relay is tried.
+const directDown = new Set()
+export function _resetDirectDown() {
+  directDown.clear()
+}
+
+// Returns the sample buffers, with on the array:
+//   via          'direct' | 'relay' — how the samples were fetched
+//   directError  why the direct fetch failed, when it did
+//   lastError    the reason to record when NOTHING came back ("direct: …;
+//                relay: …" when a relay was tried too)
+// `relayUrl` (optional) is a function returning a fresh relay URL per sample.
+export async function captureSamples(url, { relayUrl = null } = {}) {
   const samples = []
+  samples.via = 'direct'
+  const relayAvailable = Boolean(relayUrl?.())
   for (let i = 0; i < SAMPLE_COUNT; i++) {
     if (i > 0) await new Promise(r => setTimeout(r, SAMPLE_DELAY_MS))
+    // How long each attempt took is half the diagnosis: ~10 s is a connect
+    // timeout (packets dropped), milliseconds is a refusal or a DNS failure.
+    const t0 = Date.now()
     try {
       const res = await fetch(url)
       // An error response still has a body, and pickBestFrame prefers the
@@ -93,19 +148,88 @@ async function captureSamples(url) {
       // it here: a camera answering with errors is a failed camera, and
       // "no samples" is already handled by every caller.
       if (!res.ok) {
-        logger.warn(`Webcam sample ${i} returned HTTP ${res.status} for ${url}`)
+        samples.lastError = `HTTP ${res.status}`
+        logger.warn(
+          `Webcam sample ${i} returned HTTP ${res.status} for ${url} after ${Date.now() - t0}ms ` +
+            `(server: ${res.headers?.get('server') || '?'}, type: ${res.headers?.get('content-type') || '?'})`,
+        )
         continue
       }
       const buf = Buffer.from(await res.arrayBuffer())
       if (buf.length === 0) {
         logger.warn(`Webcam sample ${i} was empty for ${url}`)
+        samples.lastError = 'empty response'
         continue
       }
       samples.push(buf)
     } catch (e) {
-      logger.warn(`Webcam sample ${i} failed:`, e.message)
+      samples.lastError = fetchFailureReason(e)
+      logger.warn(
+        `Webcam sample ${i} failed for ${url} after ${Date.now() - t0}ms:`,
+        samples.lastError,
+      )
+      // Already known to be failing and there is a relay to fall back on: one
+      // failed probe is enough, don't spend another 20 s confirming it.
+      if (i === 0 && relayAvailable && directDown.has(url)) break
     }
   }
+
+  if (samples.length > 0) {
+    directDown.delete(url)
+    // Note (rarely, never awaited) the address a working fetch left from.
+    noteReachable(url)
+    return samples
+  }
+
+  directDown.add(url)
+  samples.directError = samples.lastError || 'no samples'
+  if (relayAvailable) {
+    let relayError = null
+    for (let i = 0; i < SAMPLE_COUNT; i++) {
+      if (i > 0) await new Promise(r => setTimeout(r, SAMPLE_DELAY_MS))
+      const target = relayUrl()
+      const t0 = Date.now()
+      try {
+        const res = await fetch(target, { signal: AbortSignal.timeout(RELAY_TIMEOUT_MS) })
+        const type = res.headers?.get('content-type') || '?'
+        if (!res.ok) {
+          relayError = `HTTP ${res.status}`
+          logger.warn(
+            `Webcam relay sample ${i} returned HTTP ${res.status} for ${target} after ${Date.now() - t0}ms (type: ${type})`,
+          )
+          continue
+        }
+        const buf = Buffer.from(await res.arrayBuffer())
+        // The site answers unknown paths with a web page; only a JPEG is a frame.
+        if (!isJpeg(buf)) {
+          relayError = `not a JPEG (${type}, ${buf.length}B)`
+          logger.warn(`Webcam relay sample ${i} was ${relayError} for ${target}`)
+          continue
+        }
+        samples.push(buf)
+      } catch (e) {
+        relayError = fetchFailureReason(e)
+        logger.warn(
+          `Webcam relay sample ${i} failed for ${target} after ${Date.now() - t0}ms:`,
+          relayError,
+        )
+      }
+    }
+    if (samples.length > 0) {
+      samples.via = 'relay'
+      logger.warn(
+        `Webcam relay used for ${url}: ${samples.length} of ${SAMPLE_COUNT} samples through ` +
+          `${communityRelayBase()} — direct fetch failed (${samples.directError})`,
+      )
+    } else {
+      samples.lastError = `direct: ${samples.directError}; relay: ${relayError || 'no samples'}`
+      logger.warn(`Webcam relay failed for ${url} as well — ${samples.lastError}`)
+    }
+  }
+  // The direct fetch got nothing: probe each network layer (throttled,
+  // deployed functions only) so the log says where it stops — and whether
+  // the relay can see the camera, even when it just did the job.
+  await maybeDiagnoseUnreachable(url, { relayUrl: relayAvailable ? relayUrl() : null })
   return samples
 }
 
@@ -148,6 +272,7 @@ export async function captureBowenWebcam(db, sailingKey, sailingTime, dateIso, r
   const samples = await captureSamples(WEBCAM_URL)
   if (samples.length === 0) {
     logger.error('All webcam samples failed for', sailingKey)
+    await recordFetchFailure(db, CAMERA_BOWEN, samples.lastError)
     return
   }
 
@@ -201,9 +326,10 @@ export async function captureBowenCommunityWebcam(db, sailingTime, dateIso, arri
   const snap = await arrivalRef.get()
   if (snap.exists && snap.data().arrivalTime === arrivalTime) return
 
-  const samples = await captureSamples(COMMUNITY_WEBCAM_URL)
+  const samples = await captureSamples(COMMUNITY_WEBCAM_URL, { relayUrl: communityRelayUrl })
   if (samples.length === 0) {
     logger.error('All community webcam samples failed')
+    await recordFetchFailure(db, CAMERA_COMMUNITY, samples.lastError)
     return
   }
 
@@ -212,7 +338,7 @@ export async function captureBowenCommunityWebcam(db, sailingTime, dateIso, arri
   // before anything is written: a stalled community cam would otherwise file
   // a photo of the previous cycle's lineup as this arrival's. The arrival
   // singleton is left untouched, so the next poll retries.
-  const health = await recordFrame(db, CAMERA_COMMUNITY, raw)
+  const health = await recordFrame(db, CAMERA_COMMUNITY, raw, undefined, { via: samples.via })
   if (health.stale) {
     logger.warn(staleSkipMessage('Arrival photo', CAMERA_COMMUNITY, health))
     return
@@ -287,9 +413,10 @@ export async function captureLineupTimelapse(db, data) {
   // usable model there is nothing to do — skip even the fetch.
   if (decision.classifyFirst && !modelUsable()) return
 
-  const samples = await captureSamples(COMMUNITY_WEBCAM_URL)
+  const samples = await captureSamples(COMMUNITY_WEBCAM_URL, { relayUrl: communityRelayUrl })
   if (samples.length === 0) {
     logger.error('All lineup timelapse samples failed')
+    await recordFetchFailure(db, CAMERA_COMMUNITY, samples.lastError)
     return
   }
 
@@ -300,7 +427,7 @@ export async function captureLineupTimelapse(db, data) {
   // crosswalkFullAtAuto is permanent and sticky, one bad detection during an
   // outage would pin a wrong "full to crosswalk" time on the sailing and turn
   // every later probe into an unconditional save.
-  const health = await recordFrame(db, CAMERA_COMMUNITY, raw)
+  const health = await recordFrame(db, CAMERA_COMMUNITY, raw, undefined, { via: samples.via })
   if (health.stale) {
     logger.warn(staleSkipMessage('Lineup timelapse', CAMERA_COMMUNITY, health))
     return
@@ -424,6 +551,7 @@ export async function captureDepartureTimelapse(db, data) {
   const samples = await captureSamples(WEBCAM_URL)
   if (samples.length === 0) {
     logger.error('All departure timelapse samples failed')
+    await recordFetchFailure(db, CAMERA_BOWEN, samples.lastError)
     return
   }
 

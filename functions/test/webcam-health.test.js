@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import {
   recordFrame,
+  recordFetchFailure,
+  UNREACHABLE_FAILED_CAPTURES,
   frameHash,
   staleSkipMessage,
   _resetHealthCache,
@@ -192,5 +194,89 @@ describe('staleSkipMessage', () => {
     expect(msg).toContain('Lineup timelapse skipped')
     expect(msg).toContain('Bowen Community Centre')
     expect(msg).toContain('20m')
+  })
+})
+
+describe('recordFetchFailure', () => {
+  beforeEach(() => _resetHealthCache())
+
+  it('lets a single failed capture pass as a blip', async () => {
+    const db = fakeDb()
+    await recordFrame(db, CAMERA_COMMUNITY, frame('a'), T0)
+    const r = await recordFetchFailure(db, CAMERA_COMMUNITY, 'fetch failed', T0 + 5 * MIN)
+    expect(r.unreachable).toBe(false)
+    expect(db.state.writes).toHaveLength(0)
+    // …and a good frame resets the run, so two blips hours apart never add up.
+    await recordFrame(db, CAMERA_COMMUNITY, frame('b'), T0 + 10 * MIN)
+    const again = await recordFetchFailure(db, CAMERA_COMMUNITY, 'fetch failed', T0 + 15 * MIN)
+    expect(again.failedRun).toBe(1)
+    expect(again.unreachable).toBe(false)
+  })
+
+  it('publishes the camera as unreachable after consecutive failed captures', async () => {
+    const db = fakeDb()
+    await recordFrame(db, CAMERA_COMMUNITY, frame('a'), T0)
+    let r
+    for (let i = 1; i <= UNREACHABLE_FAILED_CAPTURES; i++) {
+      r = await recordFetchFailure(
+        db,
+        CAMERA_COMMUNITY,
+        'fetch failed (UND_ERR_CONNECT_TIMEOUT)',
+        T0 + i * 5 * MIN,
+      )
+    }
+    expect(r.unreachable).toBe(true)
+    expect(r.justBroke).toBe(true)
+    expect(db.state.writes).toHaveLength(1)
+    const pub = db.state.doc[CAMERA_COMMUNITY]
+    expect(pub.unreachable).toBe(true)
+    // Since the FIRST failure — when photos actually stopped.
+    expect(pub.unreachableSince).toBe(T0 + 5 * MIN)
+    expect(pub.failReason).toBe('fetch failed (UND_ERR_CONNECT_TIMEOUT)')
+    expect(pub.stale).toBe(false)
+  })
+
+  it('heartbeats while unreachable and clears on the first frame back', async () => {
+    const db = fakeDb()
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0)
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0 + 5 * MIN) // breaks → write 1
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0 + 10 * MIN) // inside heartbeat
+    expect(db.state.writes).toHaveLength(1)
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0 + 5 * MIN + HEARTBEAT_MS) // write 2
+    expect(db.state.writes).toHaveLength(2)
+    expect(db.state.doc[CAMERA_COMMUNITY].lastCheckedAt).toBe(T0 + 5 * MIN + HEARTBEAT_MS)
+
+    const back = await recordFrame(db, CAMERA_COMMUNITY, frame('a'), T0 + 6 * MIN + HEARTBEAT_MS)
+    expect(back.stale).toBe(false)
+    expect(db.state.writes).toHaveLength(3)
+    const pub = db.state.doc[CAMERA_COMMUNITY]
+    expect(pub.unreachable).toBe(false)
+    expect(pub.unreachableSince).toBeNull()
+    expect(pub.failedRun).toBe(0)
+  })
+
+  it('carries an unreachable run across a cold start', async () => {
+    const db = fakeDb()
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0)
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0 + 5 * MIN)
+    _resetHealthCache()
+    const r = await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0 + 10 * MIN)
+    expect(r.justBroke).toBe(false) // still the same outage, not a new one
+    expect(r.unreachableSince).toBe(T0)
+  })
+
+  it('leaves a frozen-frame stall running underneath', async () => {
+    const db = fakeDb()
+    await recordFrame(db, CAMERA_COMMUNITY, frame('frozen'), T0)
+    await recordFrame(db, CAMERA_COMMUNITY, frame('frozen'), T0 + 5 * MIN) // stalled
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0 + 10 * MIN)
+    await recordFetchFailure(db, CAMERA_COMMUNITY, 'x', T0 + 15 * MIN)
+    const pub = db.state.doc[CAMERA_COMMUNITY]
+    expect(pub.stale).toBe(true)
+    expect(pub.unreachable).toBe(true)
+    // Same frozen frame once it answers again: reachable, still stalled.
+    const r = await recordFrame(db, CAMERA_COMMUNITY, frame('frozen'), T0 + 20 * MIN)
+    expect(r.stale).toBe(true)
+    expect(db.state.doc[CAMERA_COMMUNITY].unreachable).toBe(false)
   })
 })
